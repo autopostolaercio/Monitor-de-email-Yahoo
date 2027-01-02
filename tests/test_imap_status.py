@@ -23,6 +23,9 @@ class FakeImap:
 
     def uid(self, command, *args):
         self.uid_calls.append((command, args))
+        if command == "SEARCH" and args[1] == "UID" and ":" not in args[2]:
+            requested = set(args[2].split(","))
+            return "OK", [" ".join(uid for uid in ("1", "2", "3") if uid in requested).encode()]
         if command == "SEARCH":
             return "OK", [b"1 2 3"]
         if command == "STORE":
