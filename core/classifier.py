@@ -60,15 +60,19 @@ HIGH_PRIORITY_TERMS = (
     "urgente", "vencimento hoje", "vence hoje", "vencido", "em atraso",
     "atrasado", "prazo final", "prazo limite", "intimacao", "notificacao extrajudicial",
     "protesto", "negativacao", "bloqueio", "suspensao", "regularizar imediatamente",
-    "multa", "juros por atraso", "corte do fornecimento", "ultimo aviso",
+    "multa", "juros por atraso", "corte do fornecimento", "ultimo aviso", "pagar hoje", "pagamento hoje", "vence amanha",
 )
 
 ATTENTION_TERMS = (
     "pendente", "pendencia", "providencia", "favor enviar", "favor encaminhar",
     "aguardamos", "solicitamos", "solicito", "necessario enviar", "documentacao",
     "retorno", "responder", "prazo", "vencimento", "guia para pagamento",
-    "boleto", "cobranca",
+    "boleto", "cobranca", "pagar", "efetuar pagamento", "realizar pagamento",
 )
+
+
+def _matches(term: str, text: str) -> bool:
+    return re.search(r"\b" + re.escape(normalize(term)) + r"\b", text) is not None
 
 
 def classify_message(subject: str, sender: str, body: str) -> Classification:
@@ -78,14 +82,14 @@ def classify_message(subject: str, sender: str, body: str) -> Classification:
     category = "Outros"
     category_terms: list[str] = []
     for candidate, terms in CATEGORY_RULES:
-        hits = [term for term in terms if normalize(term) in text]
+        hits = [term for term in terms if _matches(term, text)]
         if hits:
             category = candidate
             category_terms = hits[:3]
             break
 
-    high_hits = [term for term in HIGH_PRIORITY_TERMS if normalize(term) in text]
-    attention_hits = [term for term in ATTENTION_TERMS if normalize(term) in text]
+    high_hits = [term for term in HIGH_PRIORITY_TERMS if _matches(term, text)]
+    attention_hits = [term for term in ATTENTION_TERMS if _matches(term, text)]
 
     if high_hits:
         priority = "Alta"
