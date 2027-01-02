@@ -526,7 +526,7 @@ elif page == "Visão geral":
             for row in recent
         ])
         st.dataframe(frame, hide_index=True, use_container_width=True)
-    cats = category_counts()
+    cats = category_counts(email_address, MAILBOX)
     if cats:
         st.subheader("Distribuição por categoria")
         st.bar_chart(pd.DataFrame(cats, columns=["Categoria", "Mensagens"]).set_index("Categoria"))
@@ -636,7 +636,7 @@ elif page == "Documentos":
     a.metric("Documentos salvos", metrics["documents"])
     b.metric("Mensagens aguardando", metrics["unprocessed_attachments"])
     c.metric("Mensagens com anexos", metrics["attachments"])
-    queue = get_attachment_queue(1)
+    queue = get_attachment_queue(email_address, MAILBOX, 1)
     if queue:
         col1, col2 = st.columns([1, 2])
         with col1:
@@ -656,7 +656,7 @@ elif page == "Documentos":
             st.caption("A leitura dos anexos usa BODY.PEEK e não altera o status. A regra de leitura é aplicada separadamente durante a sincronização principal.")
     with st.expander("Mensagens com erro no processamento"):
         if st.button("Tentar novamente os itens com erro"):
-            reset_count = reset_failed_attachment_processing()
+            reset_count = reset_failed_attachment_processing(email_address, MAILBOX)
             st.success(f"{reset_count} mensagem(ns) devolvida(s) à fila.")
             st.rerun()
         errors_rows = [row for row in list_messages(limit=500) if row.get("attachment_error")]
@@ -671,7 +671,7 @@ elif page == "Documentos":
         doc_search = d1.text_input("Pesquisar documentos", placeholder="Nome do arquivo, assunto ou texto extraído...")
         doc_type = d2.selectbox("Tipo", ["Todos", "xml", "pdf"])
         st.form_submit_button("Pesquisar", use_container_width=True)
-    documents = list_attachments(doc_search, doc_type, limit=300)
+    documents = list_attachments(doc_search, doc_type, limit=300, account=email_address, mailbox=MAILBOX)
     if not documents:
         st.info("Nenhum XML ou PDF processado ainda. Clique em Processar fila de anexos para analisar os anexos das mensagens importadas.")
     else:

@@ -22,7 +22,7 @@ from .storage import (
     mark_attachments_processed,
     save_attachment,
 )
-from .yahoo_imap import YahooImapClient
+from .yahoo_imap import MAILBOX, YahooImapClient
 
 MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
@@ -196,9 +196,7 @@ def process_pending_attachments(
     username: str, app_password: str, limit: int = 20
 ) -> tuple[int, int, list[str]]:
     """Processa fila antiga/recente via IMAP somente leitura e devolve (mensagens, arquivos, erros)."""
-    from .storage import get_attachment_queue
-
-    queue = get_attachment_queue(limit)
+    queue = get_attachment_queue(username, MAILBOX, limit)
     if not queue:
         return 0, 0, []
 
@@ -210,6 +208,8 @@ def process_pending_attachments(
         client.connect()
         for message in queue:
             try:
+                if message["account"] != client.username or message["mailbox"] != MAILBOX:
+                    raise RuntimeError("Conta ou pasta divergente na fila de anexos.")
                 if str(message["uidvalidity"]) != str(client.uidvalidity):
                     raise RuntimeError("A pasta Yahoo mudou desde a importação; sincronize novamente antes de processar este anexo.")
                 raw = client.fetch_full_message(int(message["uid"]), max_bytes=MAX_MESSAGE_BYTES)

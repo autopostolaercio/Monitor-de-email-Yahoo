@@ -274,6 +274,18 @@ def count_messages() -> int:
         return int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
 
 
+def _scope(account: str | None, mailbox: str, prefix: str = "") -> tuple[str, list[Any]]:
+    """Sem conta, preserva as consultas globais usadas nas ferramentas locais."""
+    if account is None:
+        return "1", []
+    return (
+        f"{prefix}account=? AND {prefix}mailbox=? AND {prefix}uidvalidity=COALESCE("
+        "(SELECT NULLIF(uidvalidity,'') FROM sync_state WHERE account=? AND mailbox=?), "
+        f"{prefix}uidvalidity)",
+        [account, mailbox, account, mailbox],
+    )
+
+
 def get_metrics() -> dict[str, int]:
     with db_connection() as conn:
         total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
@@ -344,19 +356,22 @@ def update_status(message_db_id: int, status: str) -> None:
         )
 
 
-def category_counts() -> list[tuple[str, int]]:
+def category_counts(account: str | None = None, mailbox: str = "INBOX") -> list[tuple[str, int]]:
+    scope, params = _scope(account, mailbox)
     with db_connection() as conn:
         rows = conn.execute(
-            "SELECT category,COUNT(*) AS total FROM messages GROUP BY category ORDER BY total DESC"
+            f"SELECT category,COUNT(*) AS total FROM messages WHERE {scope} GROUP BY category ORDER BY total DESC", params
         ).fetchall()
     return [(row["category"], int(row["total"])) for row in rows]
 
 
-def get_attachment_queue(limit: int = 20) -> list[dict[str, Any]]:
+def get_attachment_queue(account: str, mailbox: str, limit: int = 20) -> list[dict[str, Any]]:
     with db_connection() as conn:
         rows = conn.execute(
-            """SELECT * FROM messages WHERE has_attachment=1 AND attachments_processed=0
-               ORDER BY received_at DESC LIMIT ?""", (int(limit),)
+            """SELECT m.* FROM messages m JOIN sync_state s
+               ON m.account=s.account AND m.mailbox=s.mailbox AND m.uidvalidity=s.uidvalidity
+               WHERE m.account=? AND m.mailbox=? AND has_attachment=1 AND attachments_processed=0
+               ORDER BY m.id LIMIT ?""", (account, mailbox, int(limit))
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -369,10 +384,11 @@ def mark_attachments_processed(message_db_id: int, error: str = "") -> None:
         )
 
 
-def reset_failed_attachment_processing() -> int:
+def reset_failed_attachment_processing(account: str, mailbox: str) -> int:
+    scope, params = _scope(account, mailbox)
     with db_connection() as conn:
         cur = conn.execute(
-            "UPDATE messages SET attachments_processed=0, attachment_error='' WHERE attachment_error!=''"
+            f"UPDATE messages SET attachments_processed=0, attachment_error='' WHERE attachment_error!='' AND {scope}", params
         )
         return int(cur.rowcount)
 
@@ -412,16 +428,17 @@ def save_attachment(item: dict[str, Any]) -> int:
         return int(row["id"])
 
 
-def list_attachments(search: str = "", extension: str = "Todos", limit: int = 500) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
+def list_attachments(search: str = "", extension: str = "Todos", limit: int = 500, *,
+                     account: str | None = None, mailbox: str = "INBOX") -> list[dict[str, Any]]:
+    scope, params = _scope(account, mailbox, "m.")
+    clauses = [scope]
     if search.strip():
         term = f"%{search.strip()}%"
         clauses.append("(a.original_name LIKE ? OR m.subject LIKE ? OR a.extracted_text LIKE ? OR a.extracted_data LIKE ?)")
         params.extend([term, term, term, term])
     if extension != "Todos":
         clauses.append("lower(a.extension)=?"); params.append(extension.lower())
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    where = " WHERE " + " AND ".join(clauses)
     with db_connection() as conn:
         rows = conn.execute(
             f"""SELECT a.*,m.subject,m.sender_name,m.sender_email,m.received_at,
