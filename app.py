@@ -35,7 +35,7 @@ init_db()
 st.markdown(
     """
     <style>
-      .block-container {padding-top: 1.5rem; padding-bottom: 2rem;}
+      .block-container {padding-top: 4.5rem; padding-bottom: 2rem;}
       div[data-testid="stMetric"] {background: #f5f7fa; padding: 13px 15px; border-radius: 10px;}
       .small-note {color: #6b7280; font-size: .88rem;}
     </style>
@@ -69,6 +69,26 @@ def test_connection(address: str, password: str) -> dict:
         client.close()
 
 
+@st.fragment(run_every=timedelta(seconds=15))
+def show_background_status() -> None:
+    running = background_active()
+    status = "Segundo plano ativo" if running else "Segundo plano inativo"
+    if running and (error := worker_error()):
+        st.error(f"**{status}** · Falha registrada em {error}. Confira a instalação.")
+        return
+
+    if not config.get("auto_sync_enabled", True):
+        detail = "Consultas automáticas pausadas. Ative a atualização em Configurações."
+    elif not email_address or not saved_password:
+        detail = "Conecte a conta Yahoo em Configurações para iniciar as consultas."
+    elif running:
+        detail = "O monitor continua consultando o Yahoo com o navegador e o terminal fechados."
+    else:
+        detail = "As consultas dependem do painel aberto. Execute ativar_segundo_plano.bat para ativar."
+    display = st.success if running else st.info
+    display(f"**{status}** · {detail}")
+
+
 def maybe_auto_sync() -> None:
     if not email_address or not saved_password or not config.get("auto_sync_enabled", True):
         return
@@ -86,7 +106,8 @@ def maybe_auto_sync() -> None:
             st.rerun()
         st.session_state.sync_stamp = stamp
         if background_active():
-            st.caption("Segundo plano ativo.")
+            if page != "Visão geral":
+                st.caption("Segundo plano ativo.")
             return
         if sync_due(email_address, interval):
             try:
@@ -196,7 +217,11 @@ def analyze_selected_message(message: dict) -> None:
     save_ai_summary(int(message["id"]), json.dumps(result, ensure_ascii=False))
 
 
-# A atualização automática fica ativa enquanto o painel estiver aberto no navegador.
+# O painel reflete também os ciclos iniciados fora do navegador.
+if page == "Visão geral":
+    st.title("Visão geral")
+    show_background_status()
+
 if page in {"Visão geral", "Caixa monitorada", "Documentos"}:
     maybe_auto_sync()
     last_auto_message = st.session_state.pop("last_auto_sync_message", None)
@@ -333,15 +358,15 @@ if page == "Configurações":
             st.rerun()
 
 elif not email_address or not saved_password:
-    st.title("Bem-vindo ao Monitor de E-mails")
+    if page != "Visão geral":
+        st.title("Bem-vindo ao Monitor de E-mails")
     st.info("Abra **Configurações** no menu esquerdo para conectar a conta Yahoo.")
 
 elif page == "Visão geral":
-    st.title("Visão geral")
-    st.caption("Resumo das mensagens importadas e dos documentos encontrados neste computador.")
+    st.caption("Mensagens e documentos da conta selecionada.")
     st.caption("Leitura no Yahoo e pendências do monitor são controles separados. O indicador de não lidos considera somente as mensagens já importadas e é atualizado a cada sincronização.")
     if config.get("auto_manage_read_status", True):
-        st.info("Regra ativa somente para mensagens novas: Alta/Atenção = não lida; Normal = lida. O lote inicial e alterações manuais são preservados.")
+        st.info("Regra ativa somente para mensagens novas: Alta/Atenção = não lida; Normal = lida. Prévia vazia ou no limite de leitura vai para revisão e preserva a leitura no Yahoo. O lote inicial e alterações manuais são preservados.")
     else:
         st.caption("A atualização automática do status de leitura está desativada nas Configurações.")
     col_sync, col_note = st.columns([1, 3])
