@@ -22,6 +22,7 @@ from core.storage import (
     get_attachment_queue, list_attachments, get_attachments_for_message,
     get_attachment, reset_failed_attachment_processing, save_ai_summary,
 )
+from core.background import background_active, worker_error
 from core.yahoo_imap import YahooImapClient, MAILBOX
 from core.sync import SyncBusy, sync_error_message, synchronize_and_process_documents, sync_due, is_overdue, process_documents
 from core.document_processor import safe_attachment_path
@@ -84,6 +85,9 @@ def maybe_auto_sync() -> None:
             st.session_state.sync_stamp = stamp
             st.rerun()
         st.session_state.sync_stamp = stamp
+        if background_active():
+            st.caption("Segundo plano ativo.")
+            return
         if sync_due(email_address, interval):
             try:
                 with st.spinner("Atualização automática: consultando novas mensagens do Yahoo..."):
@@ -247,7 +251,7 @@ if page == "Configurações":
     st.subheader("Atualização automática")
     with st.form("auto_sync_settings"):
         auto_enabled = st.checkbox(
-            "Atualizar a caixa automaticamente enquanto o monitor estiver aberto",
+            "Ativar as consultas automáticas do monitor",
             value=bool(config.get("auto_sync_enabled", True)),
         )
         interval = st.select_slider(
@@ -261,7 +265,10 @@ if page == "Configurações":
         update_config(auto_sync_enabled=auto_enabled, auto_sync_interval_minutes=int(interval))
         st.success("Preferências de atualização salvas.")
         st.rerun()
-    st.caption("A atualização automática acontece enquanto o aplicativo estiver aberto e o navegador conectado. Se o computador dormir ou o aplicativo for fechado, a consulta fica pausada.")
+    if background_active():
+        st.caption("Processo em segundo plano em execução. Use desativar_segundo_plano.bat para encerrá-lo.")
+    else:
+        st.caption("Execute ativar_segundo_plano.bat para consultar o Yahoo com o navegador e o terminal fechados.")
 
     st.divider()
     st.subheader("Status de leitura no Yahoo")
