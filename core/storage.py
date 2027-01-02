@@ -130,8 +130,12 @@ def init_db() -> None:
         # Mensagens já existentes nunca devem receber novamente a política automática.
         _ensure_column(conn, "messages", "read_policy_applied", "INTEGER NOT NULL DEFAULT 1")
         # O UID de referência separa o lote histórico inicial das mensagens que chegaram depois.
+        _ensure_column(conn, "sync_state", "last_success", "TEXT")
+        _ensure_column(conn, "sync_state", "last_error", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "sync_state", "baseline_uid", "INTEGER NOT NULL DEFAULT -1")
         conn.execute("UPDATE sync_state SET baseline_uid=last_uid WHERE baseline_uid<0")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_inbox_page
+                        ON messages(account, mailbox, uidvalidity, received_at DESC, id DESC)""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_yahoo_read_status ON messages(yahoo_read_status)")
 
@@ -163,8 +167,23 @@ def save_sync_state(
                ON CONFLICT(account, mailbox) DO UPDATE SET
                  uidvalidity=excluded.uidvalidity, last_uid=excluded.last_uid,
                  failed_uids=excluded.failed_uids, last_sync=excluded.last_sync,
+                 last_success=CASE WHEN sync_state.uidvalidity=excluded.uidvalidity
+                                   THEN sync_state.last_success END,
                  baseline_uid=excluded.baseline_uid""",
             (account, mailbox, uidvalidity, last_uid, json.dumps(sorted(set(failed_uids))), last_sync, baseline),
+        )
+
+
+def record_sync_result(account: str, mailbox: str, error: str = "") -> None:
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with db_connection() as conn:
+        conn.execute(
+            """INSERT INTO sync_state(account, mailbox, uidvalidity, last_sync, last_success, last_error)
+               VALUES(?,?, '', ?, ?, ?)
+               ON CONFLICT(account, mailbox) DO UPDATE SET
+                 last_sync=excluded.last_sync, last_error=excluded.last_error,
+                 last_success=COALESCE(excluded.last_success, sync_state.last_success)""",
+            (account, mailbox, now, None if error else now, error[:300]),
         )
 
 
@@ -213,6 +232,23 @@ def mark_read_policy_applied(message_db_id: int) -> None:
         conn.execute(
             "UPDATE messages SET read_policy_applied=1 WHERE id=?", (int(message_db_id),)
         )
+
+
+def completed_imports(account: str, mailbox: str, uidvalidity: str, uids: list[int]) -> set[int]:
+    """Identifica tentativas que já concluíram a gravação e a política de leitura."""
+    done = set()
+    with db_connection() as conn:
+        for start in range(0, len(uids), 500):
+            batch = uids[start:start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""SELECT uid FROM messages
+                    WHERE account=? AND mailbox=? AND uidvalidity=? AND read_policy_applied=1
+                    AND uid IN ({placeholders})""",
+                (account, mailbox, uidvalidity, *batch),
+            )
+            done.update(row["uid"] for row in rows)
+    return done
 
 
 def get_messages_for_yahoo_status_sync(account: str, mailbox: str, uidvalidity: str) -> list[dict[str, Any]]:

@@ -112,6 +112,14 @@ def _received_at(msg: email.message.Message, internal_date: str | None) -> str:
     return parsed.astimezone().isoformat(timespec="seconds")
 
 
+def connection_lost(exc: Exception | str) -> bool:
+    """O IMAP pode sinalizar BYE como abort ou como erro de comando."""
+    if isinstance(exc, (imaplib.IMAP4.abort, ConnectionError, TimeoutError, ssl.SSLEOFError)):
+        return True
+    detail = str(exc).casefold()
+    return "server logging out" in detail or "illegal in state logout" in detail
+
+
 class YahooImapClient:
     def __init__(self, username: str, app_password: str, timeout: int = 25) -> None:
         self.username = username.strip()
@@ -140,6 +148,9 @@ class YahooImapClient:
             self.uidvalidity = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
         except Exception:
             self.uidvalidity = "0"
+        if not self.uidvalidity.isdigit() or int(self.uidvalidity) <= 0:
+            self.close()
+            raise RuntimeError("O Yahoo não confirmou a versão da pasta (UIDVALIDITY).")
         count = int(data[0]) if data and data[0] else 0
         return {"mailbox": MAILBOX, "messages_on_server": count, "uidvalidity": self.uidvalidity}
 
@@ -151,6 +162,26 @@ class YahooImapClient:
             raise RuntimeError("O Yahoo não retornou a lista de mensagens.")
         raw = data[0] if data and data[0] else b""
         return [int(value) for value in raw.split() if value.isdigit()]
+
+    def search_existing_uids(self, uids: list[int]) -> set[int]:
+        """Consulta somente os identificadores da fila, sem baixar o conteúdo."""
+        if self.connection is None:
+            raise RuntimeError("Conexão IMAP não iniciada.")
+        existing = set()
+        for start in range(0, len(uids), 100):
+            batch = set(uids[start:start + 100])
+            sequence = ",".join(str(uid) for uid in sorted(batch))
+            status, data = self.connection.uid("SEARCH", None, "UID", sequence)
+            if status != "OK" or not data or not isinstance(data[0], bytes):
+                raise RuntimeError("O Yahoo não confirmou quais mensagens continuam na INBOX.")
+            values = data[0].split()
+            if not all(value.isdigit() for value in values):
+                raise RuntimeError("Resposta inválida ao conferir a fila no Yahoo.")
+            found = {int(value) for value in values}
+            if not found.issubset(batch):
+                raise RuntimeError("O Yahoo retornou identificadores fora da consulta. A fila foi preservada.")
+            existing.update(found)
+        return existing
 
     def search_unseen_uids(self) -> list[int]:
         """Retorna UIDs atualmente não lidos no servidor, sem alterar qualquer flag."""
@@ -200,17 +231,24 @@ class YahooImapClient:
         if status != "OK":
             raise RuntimeError(f"Falha ao ler os cabeçalhos da mensagem UID {uid}.")
         header_bytes = _extract_literal(header_data)
+        if not header_bytes:
+            raise RuntimeError(f"Cabeçalhos ausentes para o UID {uid}.")
         internal_date, size_bytes = _meta_from_fetch(header_data)
 
         status, body_data = self.connection.uid(
             "FETCH", str(uid), f"(BODY.PEEK[TEXT]<0.{BODY_PREVIEW_BYTES}>)"
         )
-        if status != "OK":
-            body_bytes = b""
-        else:
-            body_bytes = _extract_literal(body_data)
+        if status != "OK" or not any(
+            isinstance(item, tuple) and len(item) > 1 and isinstance(item[1], bytes)
+            for item in body_data or []
+        ):
+            raise RuntimeError(f"Falha ao consultar o corpo da mensagem UID {uid}.")
+        body_bytes = _extract_literal(body_data)
+        expected = min(BODY_PREVIEW_BYTES, max(0, size_bytes - len(header_bytes)))
+        if len(body_bytes) < expected:
+            raise RuntimeError(f"Corpo incompleto na resposta para o UID {uid}.")
 
-        raw_message = header_bytes + b"\r\n" + body_bytes
+        raw_message = header_bytes.rstrip(b"\r\n") + b"\r\n\r\n" + body_bytes
         msg = BytesParser(policy=policy.default).parsebytes(raw_message)
 
         subject = _decode_header(msg.get("Subject")) or "(sem assunto)"

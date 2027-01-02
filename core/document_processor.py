@@ -22,7 +22,7 @@ from .storage import (
     mark_attachments_processed,
     save_attachment,
 )
-from .yahoo_imap import MAILBOX, YahooImapClient
+from .yahoo_imap import MAILBOX, YahooImapClient, connection_lost
 
 MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
@@ -218,6 +218,9 @@ def process_pending_attachments(
                 processed_messages += 1
                 files_saved += len(records)
             except Exception as exc:
+                if connection_lost(exc):
+                    # Uma queda de sessão mantém este item e os seguintes na fila.
+                    raise
                 mark_attachments_processed(int(message["id"]), str(exc))
                 errors.append(f"{message['subject'][:70]}: {str(exc)[:180]}")
     finally:

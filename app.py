@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 import sys
 
@@ -18,15 +18,13 @@ from core.config import (
 )
 from core.storage import (
     init_db, get_metrics, list_messages, get_message, update_status,
-    get_sync_state, save_sync_state, save_message, category_counts,
+    get_sync_state, category_counts,
     get_attachment_queue, list_attachments, get_attachments_for_message,
-    get_attachment, mark_attachments_processed, reset_failed_attachment_processing,
-    save_ai_summary, get_messages_for_yahoo_status_sync, update_yahoo_read_status,
-    refresh_yahoo_read_status, is_read_policy_applied, mark_read_policy_applied,
+    get_attachment, reset_failed_attachment_processing, save_ai_summary,
 )
 from core.yahoo_imap import YahooImapClient, MAILBOX
-from core.read_policy import should_mark_as_read, yahoo_read_status_label, should_apply_read_policy
-from core.document_processor import process_pending_attachments, safe_attachment_path
+from core.sync import SyncBusy, sync_error_message, synchronize_and_process_documents, sync_due, is_overdue, process_documents
+from core.document_processor import safe_attachment_path
 from core.ollama_local import list_local_models, analyze_email_local
 from core.message_summary import summarize_email
 
@@ -70,167 +68,34 @@ def test_connection(address: str, password: str) -> dict:
         client.close()
 
 
-def synchronize(
-    address: str,
-    password: str,
-    initial_limit: int,
-    manage_read_status: bool = True,
-) -> tuple[int, int, list[str], int, int]:
-    r"""Importa o lote inicial sem tocar nas flags e aplica a regra uma vez só em novos UIDs."""
-    client = YahooImapClient(address, password)
-    imported = 0
-    failed: list[int] = []
-    errors: list[str] = []
-    marked_read = 0
-    marked_unread = 0
-    message_db_id: int | None = None
-    try:
-        client.connect(readonly=not manage_read_status)
-        state = get_sync_state(address, MAILBOX)
-
-        if state is None or str(state["uidvalidity"]) != str(client.uidvalidity):
-            # Linha de base: mensagens que já estavam na caixa antes do monitor.
-            # Elas são importadas para pesquisa, mas o status que o usuário definiu no Yahoo é preservado.
-            all_uids = client.search_all_uids()
-            candidates = all_uids[-initial_limit:]
-            baseline_uid = max(all_uids) if all_uids else 0
-            last_uid = baseline_uid
-            retry_uids: list[int] = []
-        else:
-            last_uid = int(state["last_uid"])
-            stored_baseline = state.get("baseline_uid")
-            baseline_uid = int(last_uid if stored_baseline is None or int(stored_baseline) < 0 else stored_baseline)
-            retry_uids = state.get("failed_uids", [])
-            new_uids = client.search_uids_after(last_uid)
-            candidates = sorted(set(retry_uids + new_uids))
-
-        for uid in candidates:
-            message_db_id = None
-            try:
-                policy_eligible = int(uid) > baseline_uid
-                message = client.fetch_message(uid)
-                # UIDs do lote inicial não recebem regra automática. Mensagens novas ficam
-                # pendentes de aplicar a regra até o STORE ser confirmado pelo Yahoo.
-                message["read_policy_applied"] = int(not (policy_eligible and manage_read_status))
-                message_db_id = save_message(message)
-
-                apply_policy = (
-                    manage_read_status
-                    and should_apply_read_policy(
-                        uid, baseline_uid, is_read_policy_applied(message_db_id)
-                    )
-                )
-                if apply_policy:
-                    # Alta/Atenção ficam não lidas; Normal fica lida.
-                    is_read = should_mark_as_read(message.get("priority", ""))
-                    client.set_seen(uid, is_read=is_read)
-                    update_yahoo_read_status(message_db_id, yahoo_read_status_label(is_read))
-                    mark_read_policy_applied(message_db_id)
-                    if is_read:
-                        marked_read += 1
-                    else:
-                        marked_unread += 1
-                elif not manage_read_status and not is_read_policy_applied(message_db_id):
-                    # Se a automação estiver desligada, não aplicar a regra retroativamente.
-                    mark_read_policy_applied(message_db_id)
-
-                imported += 1
-            except Exception as exc:
-                if message_db_id is not None and manage_read_status:
-                    update_yahoo_read_status(message_db_id, "Erro", str(exc))
-                failed.append(uid)
-                errors.append(f"UID {uid}: {str(exc)[:180]}")
-
-        if candidates:
-            last_uid = max(last_uid, max(candidates))
-        # Consulta o status real do Yahoo, sem sobrescrever a flag de leitura.
-        unseen_uids = client.search_unseen_uids()
-        refresh_yahoo_read_status(address, MAILBOX, client.uidvalidity, unseen_uids)
-        save_sync_state(
-            address, MAILBOX, client.uidvalidity, last_uid, failed,
-            datetime.now().astimezone().isoformat(timespec="seconds"),
-            baseline_uid=baseline_uid,
-        )
-        return imported, len(failed), errors[:5], marked_read, marked_unread
-    finally:
-        client.close()
-
-
-def apply_read_policy_to_existing(address: str, password: str) -> dict[str, int]:
-    """Aplica a política às mensagens já importadas que ainda estão na INBOX atual."""
-    client = YahooImapClient(address, password)
-    totals = {"read": 0, "unread": 0, "skipped": 0, "failed": 0}
-    try:
-        client.connect(readonly=False)
-        state = get_sync_state(address, MAILBOX)
-        if not state or str(state.get("uidvalidity")) != str(client.uidvalidity):
-            raise RuntimeError(
-                "A versão atual da INBOX ainda não foi sincronizada. Clique em 'Sincronizar agora' e tente novamente."
-            )
-
-        remote_uids = set(client.search_all_uids())
-        local_messages = get_messages_for_yahoo_status_sync(address, MAILBOX, client.uidvalidity)
-        for item in local_messages:
-            uid = int(item["uid"])
-            if uid not in remote_uids:
-                totals["skipped"] += 1
-                continue
-            is_read = should_mark_as_read(item.get("priority", ""))
-            try:
-                client.set_seen(uid, is_read=is_read)
-                update_yahoo_read_status(int(item["id"]), yahoo_read_status_label(is_read))
-                totals["read" if is_read else "unread"] += 1
-            except Exception as exc:
-                update_yahoo_read_status(int(item["id"]), "Erro", str(exc))
-                totals["failed"] += 1
-        return totals
-    finally:
-        client.close()
-
-
-def synchronize_and_process_documents(
-    address: str,
-    password: str,
-    initial_limit: int,
-    manage_read_status: bool = True,
-):
-    imported, failed_count, errors, marked_read, marked_unread = synchronize(
-        address, password, initial_limit, manage_read_status=manage_read_status
-    )
-    processed, files_saved, document_errors = process_pending_attachments(address, password, limit=10)
-    return (
-        imported, failed_count, errors, processed, files_saved, document_errors,
-        marked_read, marked_unread,
-    )
-
-
-def sync_due(address: str, minutes: int) -> bool:
-    state = get_sync_state(address, MAILBOX)
-    if not state or not state.get("last_sync"):
-        return True
-    try:
-        last = datetime.fromisoformat(str(state["last_sync"]))
-        if last.tzinfo is None:
-            last = last.astimezone()
-        return datetime.now().astimezone() - last >= timedelta(minutes=minutes)
-    except (TypeError, ValueError):
-        return True
-
-
 def maybe_auto_sync() -> None:
     if not email_address or not saved_password or not config.get("auto_sync_enabled", True):
         return
     interval = int(config.get("auto_sync_interval_minutes", 15))
 
-    @st.fragment(run_every=timedelta(minutes=interval), key="monitor_periodic_sync")
+    @st.fragment(run_every=timedelta(minutes=1))
     def _periodic_sync_fragment() -> None:
+        active = load_config()
+        if active != config or get_saved_password(email_address) != saved_password:
+            st.rerun()
+        latest = get_sync_state(email_address, MAILBOX)
+        stamp = (email_address, (latest or {}).get("last_sync"))
+        if st.session_state.get("sync_stamp", stamp) != stamp:
+            st.session_state.sync_stamp = stamp
+            st.rerun()
+        st.session_state.sync_stamp = stamp
         if sync_due(email_address, interval):
             try:
                 with st.spinner("Atualização automática: consultando novas mensagens do Yahoo..."):
-                    imported, failed_count, errors, processed_docs, saved_docs, document_errors, marked_read, marked_unread = synchronize_and_process_documents(
+                    result = synchronize_and_process_documents(
                         email_address, saved_password, int(config.get("initial_import_limit", 100)),
                         manage_read_status=bool(config.get("auto_manage_read_status", True)),
+                        interval_minutes=interval,
                     )
+                if result is None:
+                    st.caption("O monitor já iniciou esta consulta em outra sessão. O painel será atualizado ao concluir.")
+                    return
+                imported, failed_count, errors, processed_docs, saved_docs, document_errors, marked_read, marked_unread = result
                 st.session_state["last_auto_sync_message"] = (
                     f"Atualização automática concluída: {imported} mensagem(ns) nova(s); "
                     f"{marked_read} com status definido como lida(s) e {marked_unread} como não lida(s); "
@@ -239,12 +104,10 @@ def maybe_auto_sync() -> None:
                 if failed_count or document_errors:
                     st.session_state["last_auto_sync_message"] += " Algumas mensagens/anexos precisam de nova tentativa."
                     st.session_state["last_auto_sync_errors"] = errors + document_errors
-                # Atualiza métricas e listas da página depois do ciclo automático.
+                st.session_state.pop("sync_stamp", None)
                 st.rerun()
             except Exception as exc:
-                st.session_state["last_auto_sync_message"] = f"Falha na atualização automática: {str(exc)[:220]}"
-                st.session_state["last_auto_sync_errors"] = []
-        st.caption(f"Atualização automática ativada · próxima consulta em até {interval} minuto(s), enquanto o painel permanecer aberto.")
+                st.warning(f"Falha na atualização automática: {sync_error_message(exc)[:220]}")
 
     _periodic_sync_fragment()
 
@@ -475,16 +338,34 @@ elif page == "Visão geral":
                     for error in (errors + document_errors):
                         st.caption(error)
                 st.rerun()
+            except SyncBusy:
+                st.info("O monitor já está atualizando esta conta. Aguarde a conclusão para iniciar outra consulta.")
             except Exception as exc:
                 st.error(f"Erro na sincronização: {exc}")
     with col_note:
         state = get_sync_state(email_address, MAILBOX)
         if config.get("auto_sync_enabled", True):
-            st.caption(f"Atualização automática ativada · intervalo de {config.get('auto_sync_interval_minutes', 15)} minutos, enquanto o painel estiver aberto.")
+            st.caption(f"Atualização automática a cada {config['auto_sync_interval_minutes']} minutos.")
         else:
             st.caption("Atualização automática desativada. Use o botão para consultar mensagens novas.")
-        if state and state.get("last_sync"):
-            st.caption(f"Última consulta: {str(state['last_sync']).replace('T', ' ')[:16]}")
+        last_success = (state or {}).get("last_success")
+        if last_success:
+            st.caption(f"Última sincronização bem-sucedida em {last_success[:16].replace('T', ' ')}")
+        else:
+            st.caption("Aguardando a primeira sincronização completa.")
+        last_attempt = (state or {}).get("last_sync")
+        if last_attempt and last_attempt != last_success:
+            st.caption(f"Última tentativa em {last_attempt[:16].replace('T', ' ')}")
+        if state and state["last_error"]:
+            st.warning(sync_error_message(state["last_error"]))
+        elif config["auto_sync_enabled"] and is_overdue(last_attempt, int(config["auto_sync_interval_minutes"])):
+            st.info("O próximo ciclo está pendente. Você também pode usar Sincronizar agora.")
+        if state and state["failed_uids"]:
+            count = len(state["failed_uids"])
+            st.info(
+                f"Fila de retomada · {count} itens para conferir. "
+                "O monitor pula os já concluídos e busca os restantes na INBOX."
+            )
 
     metrics = get_metrics()
     m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -500,13 +381,15 @@ elif page == "Visão geral":
         if st.button("Processar anexos pendentes", type="primary"):
             try:
                 with st.spinner("Baixando e analisando anexos XML/PDF em modo somente leitura..."):
-                    processed, saved, errors = process_pending_attachments(email_address, saved_password, limit=100)
+                    processed, saved, errors = process_documents(email_address, saved_password, limit=100)
                 st.success(f"Concluído: {processed} mensagem(ns) analisada(s), {saved} documento(s) salvo(s).")
                 if errors:
                     st.warning("Alguns anexos não puderam ser processados:")
                     for error in errors:
                         st.caption(error)
                 st.rerun()
+            except SyncBusy:
+                st.info("O monitor já está atualizando esta conta. Aguarde a conclusão para iniciar outra consulta.")
             except Exception as exc:
                 st.error(f"Falha ao processar anexos: {exc}")
 
@@ -650,10 +533,12 @@ elif page == "Documentos":
                         for error in errors:
                             st.caption(error)
                     st.rerun()
+                except SyncBusy:
+                    st.info("O monitor já está atualizando esta conta. Aguarde a conclusão para iniciar outra consulta.")
                 except Exception as exc:
                     st.error(f"Erro no processamento: {exc}")
         with col2:
-            st.caption("A leitura dos anexos usa BODY.PEEK e não altera o status. A regra de leitura é aplicada separadamente durante a sincronização principal.")
+            st.caption("A leitura dos anexos usa BODY.PEEK e preserva o status no Yahoo.")
     with st.expander("Mensagens com erro no processamento"):
         if st.button("Tentar novamente os itens com erro"):
             reset_count = reset_failed_attachment_processing(email_address, MAILBOX)
