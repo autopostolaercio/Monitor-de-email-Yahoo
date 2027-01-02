@@ -130,6 +130,8 @@ def init_db() -> None:
         # Mensagens já existentes nunca devem receber novamente a política automática.
         _ensure_column(conn, "messages", "read_policy_applied", "INTEGER NOT NULL DEFAULT 1")
         # O UID de referência separa o lote histórico inicial das mensagens que chegaram depois.
+        _ensure_column(conn, "messages", "review_important", "INTEGER")
+        _ensure_column(conn, "messages", "review_reason", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "sync_state", "last_success", "TEXT")
         _ensure_column(conn, "sync_state", "last_error", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "sync_state", "baseline_uid", "INTEGER NOT NULL DEFAULT -1")
@@ -193,12 +195,13 @@ def save_message(message: dict[str, Any]) -> int:
         "account", "mailbox", "uidvalidity", "uid", "message_id", "subject",
         "sender_name", "sender_email", "received_at", "snippet", "category",
         "priority", "reason", "suggested_action", "has_attachment", "size_bytes",
-        "status", "status_explicit", "read_policy_applied",
+        "review_reason", "status", "status_explicit", "read_policy_applied",
     )
-    values = [message.get(field) for field in fields]
-    values[-3] = message.get("status", "Sem pendência")
-    values[-2] = int(message.get("status_explicit", 0))
-    values[-1] = int(message.get("read_policy_applied", 1))
+    values = [message.get(field) for field in fields[:-4]]
+    values.extend([
+        message.get("review_reason", ""), message.get("status", "Sem pendência"),
+        int(message.get("status_explicit", 0)), int(message.get("read_policy_applied", 1)),
+    ])
     with db_connection() as conn:
         conn.execute(
             f"""INSERT INTO messages({','.join(fields)}, created_at)
@@ -209,6 +212,8 @@ def save_message(message: dict[str, Any]) -> int:
                 received_at=excluded.received_at, snippet=excluded.snippet,
                 category=excluded.category, priority=excluded.priority,
                 reason=excluded.reason, suggested_action=excluded.suggested_action,
+                review_reason=CASE WHEN messages.review_important IS NULL
+                                   THEN excluded.review_reason ELSE '' END,
                 has_attachment=excluded.has_attachment, size_bytes=excluded.size_bytes""",
             (*values, now),
         )
@@ -322,37 +327,54 @@ def _scope(account: str | None, mailbox: str, prefix: str = "") -> tuple[str, li
     )
 
 
-def get_metrics() -> dict[str, int]:
+def get_metrics(account: str | None = None, mailbox: str = "INBOX") -> dict[str, int]:
+    scope, params = _scope(account, mailbox, "m.")
     with db_connection() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-        high = conn.execute("SELECT COUNT(*) FROM messages WHERE priority='Alta' AND status!='Resolvido'").fetchone()[0]
-        attention = conn.execute("SELECT COUNT(*) FROM messages WHERE priority='Atenção' AND status!='Resolvido'").fetchone()[0]
-        pending = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE status='Pendente' AND status_explicit=1"
+        row = conn.execute(
+            f"""SELECT COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE priority='Alta' AND status!='Resolvido') AS high,
+                COUNT(*) FILTER (WHERE priority='Atenção' AND status!='Resolvido') AS attention,
+                COUNT(*) FILTER (WHERE status='Pendente' AND status_explicit=1) AS pending,
+                COUNT(*) FILTER (WHERE yahoo_read_status='Não lido') AS yahoo_unread,
+                COUNT(*) FILTER (WHERE has_attachment=1) AS attachments,
+                COUNT(*) FILTER (WHERE has_attachment=1 AND attachments_processed=0) AS unprocessed_attachments,
+                COUNT(*) FILTER (WHERE attachment_error!='') AS attachment_errors,
+                COUNT(*) FILTER (WHERE priority='Normal' AND review_important IS NOT NULL) AS reviewed_normal,
+                COUNT(*) FILTER (WHERE priority='Normal' AND review_important=1) AS missed_important,
+                COUNT(*) FILTER (WHERE review_reason!='') AS review
+                FROM messages m WHERE {scope}""", params
+        ).fetchone()
+        metrics = dict(row)
+        metrics["documents"] = conn.execute(
+            f"""SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id=a.message_db_id
+                WHERE {scope}""", params
         ).fetchone()[0]
-        yahoo_unread = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE yahoo_read_status='Não lido'"
-        ).fetchone()[0]
-        messages_with_attachments = conn.execute("SELECT COUNT(*) FROM messages WHERE has_attachment=1").fetchone()[0]
-        documents = conn.execute("SELECT COUNT(*) FROM attachments").fetchone()[0]
-        unprocessed = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE has_attachment=1 AND attachments_processed=0"
-        ).fetchone()[0]
-    return {
-        "total": int(total), "high": int(high), "attention": int(attention),
-        "pending": int(pending), "yahoo_unread": int(yahoo_unread),
-        "attachments": int(messages_with_attachments),
-        "documents": int(documents), "unprocessed_attachments": int(unprocessed),
-    }
+    return metrics
+
+
+def complete_review(message_db_id: int, important: bool) -> None:
+    with db_connection() as conn:
+        conn.execute(
+            "UPDATE messages SET review_reason='', review_important=? WHERE id=?",
+            (int(important), message_db_id),
+        )
 
 
 def list_messages(
     search: str = "", category: str = "Todas", priority: str = "Todas",
     status: str = "Todos", limit: int = 500, date_from: str | None = None,
-    date_to: str | None = None,
+    date_to: str | None = None, *, account: str | None = None, mailbox: str = "INBOX",
+    unread_only: bool = False, review_only: bool = False, offset: int = 0,
+    attachment_errors_only: bool = False,
 ) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
+    scope, params = _scope(account, mailbox)
+    clauses = [scope]
+    if unread_only:
+        clauses.append("yahoo_read_status='Não lido'")
+    if review_only:
+        clauses.append("review_reason!=''")
+    if attachment_errors_only:
+        clauses.append("attachment_error!=''")
     if search.strip():
         term = f"%{search.strip()}%"
         clauses.append("(subject LIKE ? OR sender_name LIKE ? OR sender_email LIKE ? OR snippet LIKE ?)")
@@ -367,11 +389,11 @@ def list_messages(
         clauses.append("substr(received_at,1,10)>=?"); params.append(date_from)
     if date_to:
         clauses.append("substr(received_at,1,10)<=?"); params.append(date_to)
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    where = " WHERE " + " AND ".join(clauses)
     with db_connection() as conn:
         rows = conn.execute(
-            f"SELECT * FROM messages{where} ORDER BY received_at DESC,id DESC LIMIT ?",
-            (*params, int(limit)),
+            f"SELECT * FROM messages{where} ORDER BY received_at DESC,id DESC LIMIT ? OFFSET ?",
+            (*params, int(limit), int(offset)),
         ).fetchall()
     return [dict(row) for row in rows]
 

@@ -18,7 +18,7 @@ from core.config import (
 )
 from core.storage import (
     init_db, get_metrics, list_messages, get_message, update_status,
-    get_sync_state, category_counts,
+    get_sync_state, category_counts, complete_review,
     get_attachment_queue, list_attachments, get_attachments_for_message,
     get_attachment, reset_failed_attachment_processing, save_ai_summary,
 )
@@ -110,6 +110,24 @@ def maybe_auto_sync() -> None:
                 st.warning(f"Falha na atualização automática: {sync_error_message(exc)[:220]}")
 
     _periodic_sync_fragment()
+
+
+@st.dialog("Texto da mensagem")
+def show_message_text(message: dict) -> None:
+    client = YahooImapClient(email_address, saved_password)
+    try:
+        with st.spinner("Lendo a mensagem no Yahoo..."):
+            client.connect(readonly=True)
+            body = client.fetch_message_text(message)
+        st.text(message["subject"])
+        if body:
+            st.text(body)
+        else:
+            st.info("Sem texto visível. Confira o conteúdo original e os anexos no Yahoo.")
+    except Exception as exc:
+        st.error(f"Falha ao abrir a mensagem. {exc}")
+    finally:
+        client.close()
 
 
 def render_message_attachments(message_id: int) -> None:
@@ -249,7 +267,7 @@ if page == "Configurações":
     st.subheader("Status de leitura no Yahoo")
     st.write(
         "Na primeira sincronização, o monitor importa os e-mails que já existem sem alterar a leitura no Yahoo. "
-        "Depois desse marco, a regra é aplicada uma única vez às mensagens realmente novas: Alta/Atenção ficam não lidas e Normal fica lida. "
+        "Depois desse marco, a regra é aplicada uma única vez às mensagens realmente novas: Alta/Atenção ficam não lidas e Normal fica lida. Prévia vazia ou no limite de leitura vai para revisão e preserva a leitura no Yahoo. "
         "Se você alterar manualmente o status de uma mensagem no Yahoo, o monitor respeita sua escolha nas próximas sincronizações."
     )
     with st.form("read_status_policy_settings"):
@@ -367,7 +385,7 @@ elif page == "Visão geral":
                 "O monitor pula os já concluídos e busca os restantes na INBOX."
             )
 
-    metrics = get_metrics()
+    metrics = get_metrics(email_address, MAILBOX)
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Importados", metrics["total"])
     m2.metric("Não lidos monitorados", metrics["yahoo_unread"], help="Mensagens importadas que aparecem como não lidas no Yahoo na última sincronização.")
@@ -376,8 +394,17 @@ elif page == "Visão geral":
     m5.metric("Pendências abertas", metrics["pending"], help="Somente tarefas que você criou explicitamente no monitor. Não é a quantidade de e-mails não lidos.")
     m6.metric("Documentos", metrics["documents"])
 
+    if metrics["reviewed_normal"]:
+        st.caption(
+            f"Das {metrics['reviewed_normal']} mensagens de prioridade Normal revisadas, "
+            f"{metrics['missed_important']} foram consideradas importantes pela equipe."
+        )
+    if metrics["review"]:
+        st.caption(f"Para revisão na Caixa monitorada · {metrics['review']} mensagens")
+    if metrics["attachment_errors"]:
+        st.warning(f"{metrics['attachment_errors']} falha(s) de anexos. Reprocesse em Documentos.")
     if metrics["unprocessed_attachments"]:
-        st.warning(f"Há {metrics['unprocessed_attachments']} mensagem(ns) com anexos aguardando processamento local.")
+        st.caption(f"Fila de anexos · {metrics['unprocessed_attachments']} mensagens aguardando processamento local")
         if st.button("Processar anexos pendentes", type="primary"):
             try:
                 with st.spinner("Baixando e analisando anexos XML/PDF em modo somente leitura..."):
@@ -394,7 +421,7 @@ elif page == "Visão geral":
                 st.error(f"Falha ao processar anexos: {exc}")
 
     st.subheader("Mensagens recentes")
-    recent = list_messages(limit=8)
+    recent = list_messages(limit=8, account=email_address, mailbox=MAILBOX)
     if not recent:
         st.info("Ainda não há mensagens importadas. Clique em Sincronizar agora.")
     else:
@@ -416,7 +443,7 @@ elif page == "Visão geral":
 
 elif page == "Caixa monitorada":
     st.title("Caixa monitorada")
-    st.caption("Pesquisa local nas mensagens importadas. Para ler a mensagem integral, abra o Yahoo pelo link.")
+    st.caption("Pesquisa local nas mensagens importadas. Abra os detalhes para consultar o texto completo.")
     with st.form("filters"):
         f1, f2, f3, f4, f5 = st.columns([2, 1.5, 1, 1, 1])
         search = f1.text_input("Pesquisar", placeholder="Assunto, remetente ou conteúdo...")
@@ -424,6 +451,8 @@ elif page == "Caixa monitorada":
         priority = f3.selectbox("Prioridade", ["Todas", "Alta", "Atenção", "Normal"])
         status = f4.selectbox("Acompanhamento", ["Todos", "Sem pendência", "Pendente", "Resolvido"])
         period = f5.selectbox("Período", ["Qualquer período", "Últimos 7 dias", "Últimos 30 dias", "Últimos 90 dias"])
+        unread_only = st.checkbox("Somente não lidos no Yahoo")
+        review_only = st.checkbox("Somente mensagens para revisão")
         st.form_submit_button("Aplicar filtros", use_container_width=True)
     result_limit = st.select_slider("Mensagens exibidas", options=[50, 100, 200], value=100)
     date_from = None
@@ -436,17 +465,38 @@ elif page == "Caixa monitorada":
         date_from = (date.today() - timedelta(days=89)).isoformat()
     else:
         date_to = None
-    messages = list_messages(search, category, priority, status, limit=int(result_limit), date_from=date_from, date_to=date_to)
+    filters = (email_address, search, category, priority, status, period, unread_only, review_only, result_limit)
+    if st.session_state.get("inbox_filters") != filters:
+        st.session_state.inbox_filters = filters
+        st.session_state.inbox_page = 0
+    page_index = st.session_state.inbox_page
+    messages = list_messages(
+        search, category, priority, status, limit=result_limit + 1,
+        date_from=date_from, date_to=date_to, account=email_address, mailbox=MAILBOX,
+        unread_only=unread_only, review_only=review_only, offset=page_index * result_limit,
+    )
+    if not messages and page_index:
+        st.session_state.inbox_page -= 1
+        st.rerun()
     if not messages:
         st.info("Nenhuma mensagem corresponde aos filtros.")
     else:
-        st.caption(f"Exibindo até {len(messages)} mensagem(ns). A lista é limitada para manter a navegação rápida.")
+        previous, current, following = st.columns([1, 2, 1])
+        if previous.button("Anterior", disabled=page_index == 0):
+            st.session_state.inbox_page -= 1
+            st.rerun()
+        if following.button("Próxima", disabled=len(messages) <= result_limit):
+            st.session_state.inbox_page += 1
+            st.rerun()
+        messages = messages[:result_limit]
+        current.caption(f"Página {page_index + 1} · {len(messages)} mensagem(ns)")
         table = pd.DataFrame([
             {
                 "Recebido": row["received_at"].replace("T", " ")[:16],
                 "Remetente": row["sender_name"] or row["sender_email"],
                 "Assunto": row["subject"], "Categoria": row["category"],
                 "Prioridade": row["priority"], "Leitura no Yahoo": row.get("yahoo_read_status", "Não sincronizado"),
+                "Revisar": "Sim" if row["review_reason"] else "",
                 "Anexo": "Sim" if row["has_attachment"] else "Não",
                 "Acompanhamento": row["status"],
             } for row in messages
@@ -458,7 +508,27 @@ elif page == "Caixa monitorada":
         if selected:
             st.divider()
             st.subheader(selected["subject"])
-            st.link_button("Ver mensagem completa no Yahoo", "https://mail.yahoo.com/")
+            read, yahoo = st.columns(2)
+            if read.button("Ler texto completo", key=f"body_{selected['id']}"):
+                show_message_text(selected)
+            yahoo.link_button("Abrir Yahoo Mail", "https://mail.yahoo.com/")
+            with st.expander("Copiar assunto para buscar no Yahoo"):
+                st.code(selected["subject"], language=None)
+            if selected["review_reason"]:
+                st.warning(selected["review_reason"])
+            if selected["review_reason"] or selected["priority"] == "Normal":
+                if selected["review_important"] is not None:
+                    verdict = "Importante" if selected["review_important"] else "Rotina"
+                    st.caption(f"Revisão local concluída · {verdict}")
+                with st.expander("Registrar revisão local", expanded=bool(selected["review_reason"])):
+                    st.caption("A revisão registra sua avaliação e preserva a leitura no Yahoo.")
+                    important, routine = st.columns(2)
+                    if important.button("Importante", key=f"important_{selected['id']}"):
+                        complete_review(selected["id"], True)
+                        st.rerun()
+                    if routine.button("Rotina", key=f"routine_{selected['id']}"):
+                        complete_review(selected["id"], False)
+                        st.rerun()
             st.write(f"**De:** {selected['sender_name']} ({selected['sender_email']})")
             st.write(f"**Recebido:** {selected['received_at'].replace('T', ' ')}")
             c1, c2, c3 = st.columns(3)
@@ -472,7 +542,7 @@ elif page == "Caixa monitorada":
             st.write(f"**Ação sugerida pelas regras:** {selected['suggested_action']}")
             st.markdown("**Resumo do e-mail**")
             st.write(summarize_email(selected.get("snippet", "")))
-            st.caption("O conteúdo completo, links e formatação original ficam disponíveis no Yahoo Mail.")
+            st.caption("Para ver a formatação original, abra o Yahoo Mail.")
 
             if selected["has_attachment"]:
                 attachments = get_attachments_for_message(int(selected["id"]))
@@ -514,7 +584,7 @@ elif page == "Caixa monitorada":
 elif page == "Documentos":
     st.title("Documentos")
     st.caption("Anexos XML e PDF baixados e analisados localmente. A leitura dos anexos usa BODY.PEEK; o status do e-mail segue a regra de prioridade aplicada na sincronização.")
-    metrics = get_metrics()
+    metrics = get_metrics(email_address, MAILBOX)
     a, b, c = st.columns(3)
     a.metric("Documentos salvos", metrics["documents"])
     b.metric("Mensagens aguardando", metrics["unprocessed_attachments"])
@@ -526,7 +596,7 @@ elif page == "Documentos":
             if st.button("Processar fila de anexos", type="primary", use_container_width=True):
                 try:
                     with st.spinner("Lendo mensagens e extraindo XML/PDF..."):
-                        processed, saved, errors = process_pending_attachments(email_address, saved_password, limit=100)
+                        processed, saved, errors = process_documents(email_address, saved_password, limit=100)
                     st.success(f"{processed} mensagem(ns) processada(s); {saved} arquivo(s) XML/PDF encontrado(s).")
                     if errors:
                         st.warning("Ocorreram limitações em alguns anexos:")
@@ -544,7 +614,7 @@ elif page == "Documentos":
             reset_count = reset_failed_attachment_processing(email_address, MAILBOX)
             st.success(f"{reset_count} mensagem(ns) devolvida(s) à fila.")
             st.rerun()
-        errors_rows = [row for row in list_messages(limit=500) if row.get("attachment_error")]
+        errors_rows = list_messages(account=email_address, mailbox=MAILBOX, attachment_errors_only=True)
         if errors_rows:
             for row in errors_rows:
                 st.write(f"**{row['subject']}** — {row['attachment_error']}")

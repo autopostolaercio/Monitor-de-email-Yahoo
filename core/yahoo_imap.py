@@ -95,7 +95,7 @@ def _plain_text_from_message(msg: email.message.Message) -> str:
     candidates = plain_candidates or html_candidates
     if not candidates:
         return ""
-    return max(candidates, key=len)[:4000]
+    return max(candidates, key=len)
 
 
 def _received_at(msg: email.message.Message, internal_date: str | None) -> str:
@@ -254,7 +254,7 @@ class YahooImapClient:
         subject = _decode_header(msg.get("Subject")) or "(sem assunto)"
         display_name, sender_email = parseaddr(_decode_header(msg.get("From")))
         display_name = display_name.strip() or sender_email
-        snippet = _plain_text_from_message(msg)
+        snippet = _plain_text_from_message(msg)[:4000]
         content_type = str(msg.get("Content-Type", "")).lower()
         has_attachment = bool(
             "multipart/mixed" in content_type
@@ -263,7 +263,14 @@ class YahooImapClient:
         )
         classification = classify_message(subject, sender_email, snippet)
 
+        review_reason = ""
+        if not snippet.strip():
+            review_reason = "Sem texto visível para classificar."
+        elif len(body_bytes) >= BODY_PREVIEW_BYTES or len(snippet) >= 4000:
+            review_reason = "Prévia no limite de leitura. Confira o restante no Yahoo."
+
         return {
+            "review_reason": review_reason,
             "account": self.username,
             "mailbox": MAILBOX,
             "uidvalidity": self.uidvalidity or "0",
@@ -273,7 +280,7 @@ class YahooImapClient:
             "sender_name": display_name[:250],
             "sender_email": sender_email[:320],
             "received_at": _received_at(msg, internal_date),
-            "snippet": snippet[:4000],
+            "snippet": snippet,
             "category": classification.category,
             "priority": classification.priority,
             "reason": classification.reason,
@@ -296,6 +303,18 @@ class YahooImapClient:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+    def fetch_message_text(self, message: dict[str, Any]) -> str:
+        """Lê o texto por UID na pasta selecionada e descarta o conteúdo bruto."""
+        if (
+            message["account"] != self.username
+            or message["mailbox"] != MAILBOX
+            or str(message["uidvalidity"]) != str(self.uidvalidity)
+        ):
+            raise RuntimeError("Conta ou pasta alterada. Atualize a caixa antes de abrir a mensagem.")
+        raw = self.fetch_full_message(int(message["uid"]))
+        parsed = BytesParser(policy=policy.default).parsebytes(raw)
+        return _plain_text_from_message(parsed)
 
     def fetch_full_message(self, uid: int, max_bytes: int = 25 * 1024 * 1024) -> bytes:
         r"""Baixa a mensagem completa com BODY.PEEK[], sem alterar a flag \Seen."""
