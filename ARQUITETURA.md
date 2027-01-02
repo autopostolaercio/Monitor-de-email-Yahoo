@@ -4,6 +4,18 @@
 
 Aplicação Streamlit em um único computador Windows, vinculada a `127.0.0.1:8501`. Persistência local com SQLite; credencial Yahoo no Gerenciador de Credenciais do Windows.
 
+## Execução sem console
+
+O módulo `core.background` inicia o painel local e a rotina de sincronização em processos independentes com `pythonw.exe`. A ativação cria um atalho no grupo Inicializar do usuário. O monitor mantém uma transação aberta em `data/background.lock` durante sua execução. O painel consulta esse bloqueio para identificar o processo e delegar o ciclo periódico. O encerramento solicita a parada por `data/background.stop` e permite concluir uma sincronização em andamento. O arquivo `data/background.log` guarda o horário e o tipo de falhas de inicialização de ciclo.
+
+## Ciclo de atualização
+
+O painel e o comando `python -m core.scheduled_sync` usam `core/sync.py`. O bloqueio por conta e pasta usa uma transação SQLite em um arquivo separado dentro de `data`. O intervalo é verificado dentro do bloqueio. A ação manual de processar documentos usa o mesmo bloqueio.
+
+Antes da primeira importação o monitor registra a linha de base e os UIDs do lote. Após as tentativas de importação grava o avanço e as falhas antes de consultar a leitura do Yahoo. A última tentativa, o último sucesso e a falha mais recente ficam em `sync_state`. A fila de anexos seleciona somente mensagens da conta, pasta e UIDVALIDITY ativos e confirma essa identidade antes de cada download.
+
+Uma falha de leitura do corpo adia a classificação. Prévia vazia ou no limite vai para revisão, preservando o estado remoto. A avaliação da equipe fica em `review_important` e a justificativa de revisão pendente em `review_reason`.
+
 ## Integração Yahoo
 
 - IMAP SSL/TLS: `imap.mail.yahoo.com:993`.
